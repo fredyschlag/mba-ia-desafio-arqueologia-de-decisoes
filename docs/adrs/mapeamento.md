@@ -175,7 +175,7 @@ Nenhum destes vira ADR, em nenhum status, nem como Rejected.
 | "monólito Laravel (5.8)" | Laravel 10, PHP 8.2 | `40d1dc9` 2023-07-11 |
 | "Os pacientes não acessam o sistema: só recebem os lembretes por e-mail" | Há API `/api/v1` para o app do paciente, e os lembretes saem por WhatsApp e SMS. O e-mail não é mais canal | `e75f608`; `routes/api.php`; `16d93d2`; `5b4aca3` |
 | Diagrama: `cron --> schedule:run --> lembretes:enviar --> SMTP` | `lembretes:enfileirar` despacha jobs na fila Redis, um worker consome. No compose de dev, o scheduler roda em contêiner próprio (`schedule:work`); em produção, Needs Input | `d79772d`; `d93c79b`; `docker-compose.yml` |
-| Diagrama e seção Anexos: "disco local (storage/app/anexos)", download que passa pelo Laravel | Anexos no S3, com URL temporária | `1eec607`; `app/Anexos/ArmazenamentoAnexos.php` |
+| Diagrama e seção Anexos: disco local do servidor (pasta `anexos` dentro de `storage/app`, segundo o documento), download que passa pelo Laravel | Anexos no S3, com URL temporária | `1eec607`; `app/Anexos/ArmazenamentoAnexos.php` |
 | Seção "Banco de dados e clínicas": schema `clinica_<slug>` por clínica, `DefinirSchemaTenant`, `database/migrations/tenant`, `tenants:migrate`, `tenants:criar` | Schema único com `tenant_id`, `IdentificarTenant` e `BelongsToTenant`. Middleware, comandos e pasta foram removidos | `08fab1a`; `827b1b7` |
 | "Toda migration nova de tabela da clínica vai para `database/migrations/tenant`" | A pasta não existe mais. As migrations ficam em `database/migrations` | `08fab1a` |
 | Status do agendamento: "agendado, confirmado ou cancelado" | Também existem "faltou" e "realizado" | `fc66a73` 2020-10-07 |
@@ -229,3 +229,97 @@ Problemas e riscos vistos no código ou nas fontes durante a escrita das ADRs. N
 | R11 | O `.env.example` traz chaves fixas de desenvolvimento (`APP_KEY` e `CPF_HASH_KEY`, esta com o comentário "chave fixa de desenvolvimento"). Reaproveitá-las fora do dev comprometeria a criptografia e o hash do CPF. | `.env.example` |
 | R12 | `docs/ARQUITETURA.md` está desatualizado desde julho de 2019 e descreve como vigentes mecanismos que não existem mais (schema por clínica, VPS, disco local, sessão em arquivo). | mapeamento (g2); `dd800dc` 2019-07-03 |
 | R13 | A busca de pacientes por nome é feita no banco. A busca tolerante a erro foi testada e revertida, com a ressalva de que a busca atual "dá conta" para o volume de então. | D06; #geral [2023-06-06 10:31–10:32] Marcos Teixeira e Thiago Fonseca |
+
+---
+
+## Estado do HEAD
+
+Levantamento feito no HEAD (`2a0b38e`), lendo o código e a configuração. `docs/ARQUITETURA.md` não é fonte do estado atual; o que ele diz e não vale mais está na seção (g2). Notação: `caminho:linha`.
+
+### 1. O que o código e o compose provam (ambiente de desenvolvimento)
+
+#### Containers do `docker-compose.yml`
+
+| Serviço | Imagem / comando | Evidência |
+|---------|------------------|-----------|
+| `nginx` | `nginx:1.27.5-alpine`, porta `8080:80`, serve `public/` e repassa PHP para `app:9000` via FastCGI | `docker-compose.yml:11-19`; `docker/nginx/default.conf:20-24` (`fastcgi_pass app:9000`) |
+| `app` | imagem `horalis-app:dev` construída por `docker/Dockerfile` (`php:8.2.34-fpm-bookworm`, extensões `pdo_pgsql`, `pgsql`, `zip`, `pcntl`, `bcmath`), `CMD php-fpm`; o entrypoint espera o banco, roda `migrate --force` e `db:seed --force` e marca `/tmp/horalis-pronto` (healthcheck) | `docker-compose.yml:21-38`; `docker/Dockerfile:3,7,25-26`; `docker/entrypoint.sh:4-15`; `docker/aguardar-banco.php:11-15` |
+| `worker` | mesma imagem, `php artisan queue:work redis --queue=notificacoes,default --tries=3 --timeout=60` | `docker-compose.yml:40-42` |
+| `scheduler` | mesma imagem, `php artisan schedule:work` | `docker-compose.yml:44-46` |
+| `postgres` | `postgres:16.15-alpine`, banco `horalis`; script de init cria `horalis_test` | `docker-compose.yml:48-61`; `docker/postgres/criar-banco-testes.sql:1` |
+| `redis` | `redis:7.2.16-alpine` | `docker-compose.yml:63-69` |
+| `s3` | `adobe/s3mock:4.7.0` (S3 local), bucket inicial `horalis-anexos`, porta `9090` | `docker-compose.yml:71-76` |
+
+Não há outros serviços no compose (nenhum mailhog, minio ou meilisearch).
+
+#### Aplicação
+
+- **Stack**: Laravel 10 / PHP 8.2 (`40d1dc9`; `docker/Dockerfile:3`); fuso `America/Sao_Paulo` e locale `pt_BR` (`config/app.php:77,90`).
+- **Banco**: `pgsql` com `search_path` fixo em `public` (`config/database.php:18,66-78`; `.env.example:11-16`). Um único schema.
+- **Redis**: fila, sessão e cache (`.env.example:19,21,22,26`; `config/queue.php:66`; `config/session.php:21`; `config/cache.php:18,77-80`); cliente `predis` (`config/database.php:124`). Jobs com falha vão para a tabela `failed_jobs` (`config/queue.php:103-106`).
+- **Rotas**: grupo `api` com prefixo `api` e rate limit de 60/min por usuário ou IP (`app/Providers/RouteServiceProvider.php:23-29`); grupo `web` (`app/Providers/RouteServiceProvider.php:30-31`). Rotas do painel em `routes/web.php:12-39`; da API em `routes/api.php:8-17`. `routes/console.php:17` só tem o `inspire` padrão.
+- **Middlewares**: alias `tenant` → `IdentificarTenant` (`app/Http/Kernel.php:85`); pilha web com sessão e CSRF (`app/Http/Kernel.php:52-58`); `TrustProxies` global (`app/Http/Kernel.php:39`) com `protected $proxies;` (`app/Http/Middleware/TrustProxies.php:15`).
+- **Tenancy**: `IdentificarTenant` lê `tenant_id` do usuário autenticado (sessão ou token) e define o `TenantContext` (`app/Http/Middleware/IdentificarTenant.php:15-27`); `TenantContext` é singleton (`app/Providers/AppServiceProvider.php:14`); `TenantScope` filtra por `tenant_id` só quando há contexto ativo (`app/Tenancy/TenantScope.php:10-13`); `BelongsToTenant` aplica o escopo e preenche `tenant_id` na criação (`app/Tenancy/BelongsToTenant.php:10-16`).
+- **Autenticação**: equipe por sessão, guard `web` com provider `users` (`config/auth.php:18-19,41-43,65-67`; `app/Http/Controllers/Auth/LoginController.php:26-34`); paciente por token Sanctum emitido em `POST /api/v1/auth/token`, que localiza a clínica pelo slug e cria o token com o nome do dispositivo (`app/Http/Controllers/Api/V1/AuthController.php:17-45`); `Paciente` usa `HasApiTokens` (`app/Models/Paciente.php:7,10`); tokens sem expiração (`config/sanctum.php:52`).
+- **Papéis**: `admin`, `recepcao`, `profissional` (`app/Models/User.php:10-12`; coluna `papel` em `database/migrations/2014_10_12_000000_create_users_table.php`). Nenhuma rota, controller ou view verifica papel: `ehAdmin()` (`app/Models/User.php:28-31`) não é chamado em `app/`, `routes/` ou `resources/`, e o layout só exibe o papel ao lado do nome (`resources/views/layouts/painel.blade.php:20`).
+- **Agenda**: `App\Agenda\Disponibilidade` calcula horários livres, conflitos e bloqueios, incluindo feriados de `config/feriados.php` (`app/Agenda/Disponibilidade.php:17-87`); usada pelo painel e pela API (`app/Http/Controllers/AgendamentoController.php:29-55`; `app/Http/Controllers/Api/V1/AgendamentoController.php:31-80`; `app/Http/Controllers/Api/V1/HorarioController.php:15-36`). A API cria agendamento numa transação com `lockForUpdate` no profissional e devolve 409 em conflito (`app/Http/Controllers/Api/V1/AgendamentoController.php:51-56`); reagendamento é o mesmo `POST` com `reagendar_de`, que cancela o anterior (`app/Http/Controllers/Api/V1/AgendamentoController.php:40-45,75`).
+- **Lembretes**: agendamento a cada 10 min com `withoutOverlapping` (`app/Console/Kernel.php:14`); `lembretes:enfileirar` percorre os tenants, calcula o "agora" no fuso de cada um, seleciona agendamentos `agendado`/`confirmado` sem lembrete nas próximas 24h e despacha `EnviarLembreteAgendamento` com trava `Cache::add` de 1h (`app/Console/Commands/EnfileirarLembretes.php:17-37`; `config/lembretes.php:5`); o job vai para a fila `notificacoes`, tem `tries=3`, `timeout=30`, `backoff=[30,120,300]`, envia pelo `CanalLembrete` e só depois grava `lembrete_enviado_em` (`app/Jobs/EnviarLembreteAgendamento.php:17-40`); `CanalLembrete` é resolvido pela `FabricaDeCanais` como `CanalComFallback` sobre `config('lembretes.canais')` = `['whatsapp', 'sms']` (`app/Providers/AppServiceProvider.php:15`; `app/Lembretes/FabricaDeCanais.php:12-34`; `config/lembretes.php:7`); a cadeia pula canal que não aceita o paciente e tenta o próximo em caso de exceção (`app/Lembretes/CanalComFallback.php:32-59`); `WhatsAppCloud` exige `aceita_whatsapp` e telefone e chama `https://graph.facebook.com/{versao}/{phone_number_id}/messages` com template `pt_BR` (`app/Lembretes/Canais/WhatsAppCloud.php:19-51`; `config/lembretes.php:9-15`); `SmsTwilio` exige telefone e chama `https://api.twilio.com/2010-04-01/Accounts/{sid}/Messages.json` (`app/Lembretes/Canais/SmsTwilio.php:19-36`); com driver `log` (padrão no `.env.example:45,50`), cada canal é embrulhado por `LogCanal`, que só registra no log (`app/Lembretes/FabricaDeCanais.php:29-31`; `app/Lembretes/Canais/LogCanal.php:23-29`).
+- **Anexos**: disco `s3` (`app/Anexos/ArmazenamentoAnexos.php:14`; `config/filesystems.php:47-57`); upload de até 10 MB (`max:10240`, tipos pdf/jpg/jpeg/png/txt) (`app/Http/Controllers/AnexoController.php:17-19`) grava em `tenants/{tenant}/agendamentos/{id}/{uuid}.{ext}` (`app/Anexos/ArmazenamentoAnexos.php:20-38`); download redireciona para URL temporária de 10 min, com endpoint público separado quando configurado (`app/Http/Controllers/AnexoController.php:26-31`; `app/Anexos/ArmazenamentoAnexos.php:16,41-58`); nginx e PHP aceitam até 20 MB (`docker/nginx/default.conf:8`; `docker/php/horalis.ini:2-3`).
+- **Criptografia**: `cpf` e `notas_clinicas` com cast `encrypted` (`app/Models/Paciente.php:29`; `app/Models/Agendamento.php:40`), cifra `AES-256-CBC` com `APP_KEY` (`config/app.php:129-131`); `cpf_hash` = HMAC-SHA256 com `CPF_HASH_KEY`, recalculado ao salvar (`app/Criptografia/HashCpf.php:15`; `config/app.php:133`; `app/Models/Paciente.php:36-40`); busca e unicidade por CPF usam o hash (`app/Http/Controllers/PacienteController.php:55,71`); busca por nome com `ilike` (`app/Http/Controllers/PacienteController.php:18`); comando `pacientes:criptografar` ainda existe (`app/Console/Commands/CriptografarDadosPacientes.php:13-49`).
+- **Eventos**: `Agendamento::alterarStatus` dispara `AgendamentoStatusAlterado` (`app/Models/Agendamento.php:58-67`); listeners síncronos `RegistrarMudancaDeStatus` (log) e `AvisarListaEspera`, que só marca `avisado_em` e registra log, sem enviar mensagem (`app/Providers/EventServiceProvider.php:21-24`; `app/Listeners/AvisarListaEspera.php:31-38`; `app/Listeners/RegistrarMudancaDeStatus.php:12-18`).
+- **Outros comandos**: `relatorios:faltas {clinica} {--mes=}` (`app/Console/Commands/RelatorioFaltas.php:13`), não agendado.
+- **Observabilidade**: exceções enviadas ao Sentry (`app/Exceptions/Handler.php:23-25`), DSN por `SENTRY_LARAVEL_DSN` (`config/sentry.php:11`; `.env.example:55-56`), `send_default_pii` falso por padrão (`config/sentry.php:54`); logs em `stderr` (`.env.example:7`; `config/logging.php:97-105`); `GET /health` devolve `{"status":"ok"}` sem tocar no banco (`routes/web.php:12`).
+- **Seed de dev**: só roda se não houver clínicas (`database/seeders/DatabaseSeeder.php:12-21`).
+
+#### Esquema final (soma das migrations)
+
+| Tabela | Colunas relevantes | Evidência |
+|--------|--------------------|-----------|
+| `tenants` | `id`, `nome`, `slug` (único), `timezone` (padrão `America/Sao_Paulo`); a coluna `schema` foi removida | `database/migrations/2019_05_06_140000_create_tenants_table.php`; `database/migrations/2022_06_28_113000_remove_schema_from_tenants_table.php` |
+| `users` | `tenant_id` (indexado, sem FK), `name`, `email` (único global), `password`, `papel` (padrão `recepcao`), `remember_token` | `database/migrations/2014_10_12_000000_create_users_table.php` |
+| `profissionais`, `servicos`, `disponibilidades`, `bloqueios`, `pacientes`, `agendamentos`, `anexos` | todas ganham `tenant_id` (FK para `tenants`, **nullable**, indexado) | `database/migrations/2022_06_09_162000_add_tenant_id_to_tabelas_da_clinica.php:9-26` |
+| `pacientes` | `nome`, `cpf` (`text`, cifrado), `cpf_hash` (64, indexado), `telefone`, `email` (único por `tenant_id`), `data_nascimento`, `senha`, `remember_token`, `aceita_whatsapp` (padrão falso) | `database/migrations/2019_04_16_095000_create_pacientes_table.php`; `database/migrations/2021_03_04_111500_add_senha_to_pacientes_table.php`; `database/migrations/2022_05_10_142000_altera_cpf_para_text_em_pacientes.php`; `database/migrations/2022_05_12_110000_add_cpf_hash_to_pacientes_table.php`; `database/migrations/2022_06_09_162000_add_tenant_id_to_tabelas_da_clinica.php:28-29`; `database/migrations/2023_09_06_104000_add_aceita_whatsapp_to_pacientes_table.php` |
+| `agendamentos` | `paciente_id`, `profissional_id`, `servico_id`, `inicio`, `fim`, `status` (padrão `agendado`; valores no model: agendado, confirmado, cancelado, faltou, realizado), `notas_clinicas` (cifrado), `lembrete_enviado_em`, `link_teleconsulta`, `convenio` (indexado); índice `(profissional_id, inicio)` | `database/migrations/2019_04_18_171000_create_agendamentos_table.php`; `database/migrations/2019_06_04_151000_add_lembrete_enviado_em_to_agendamentos_table.php`; `database/migrations/2020_03_24_101500_add_link_teleconsulta_to_agendamentos_table.php`; `database/migrations/2022_04_11_162000_add_convenio_to_agendamentos_table.php`; `app/Models/Agendamento.php:11-22` |
+| `anexos` | `agendamento_id` (FK cascade), `caminho` (chave no S3), `nome_original`, `tipo`, `tamanho` | `database/migrations/2019_06_07_110000_create_anexos_table.php` |
+| `disponibilidades` | `profissional_id`, `dia_semana`, `hora_inicio`, `hora_fim` | `database/migrations/2019_04_12_164500_create_disponibilidades_table.php` |
+| `bloqueios` | `profissional_id` (nulo = clínica inteira), `data`, `data_fim`, `motivo` | `database/migrations/2019_05_28_104000_create_bloqueios_table.php`; `database/migrations/2020_05_20_114000_add_data_fim_to_bloqueios_table.php` |
+| `profissionais` / `servicos` | `nome`, `especialidade`, `registro`, `email`, `ativo` / `nome`, `duracao_minutos` | `database/migrations/2019_04_10_103000_create_profissionais_table.php`; `database/migrations/2019_04_10_103100_create_servicos_table.php` |
+| `lista_espera` | `tenant_id` (FK, não nulo), `paciente_id`, `profissional_id`, `servico_id`, `data_desejada`, `observacao`, `avisado_em` | `database/migrations/2023_08_08_152000_create_lista_espera_table.php`; `database/migrations/2023_11_14_103000_add_avisado_em_to_lista_espera_table.php` |
+| `personal_access_tokens` | `tokenable` (morph), `name`, `token` (único), `abilities`, `last_used_at`, `expires_at` | `database/migrations/2019_12_14_000001_create_personal_access_tokens_table.php`; `database/migrations/2023_07_11_140500_add_expires_at_to_personal_access_tokens_table.php` |
+| `failed_jobs`, `password_resets` | tabelas de suporte do framework | `database/migrations/2019_08_19_000000_create_failed_jobs_table.php`; `database/migrations/2014_10_12_100000_create_password_resets_table.php` |
+
+#### O que existe de e-mail no código e na configuração
+
+Não há envio de e-mail na aplicação. O que existe:
+
+- `config/mail.php` (padrão do framework, `MAIL_MAILER` padrão `smtp`) e, no `.env.example:30-32`, `MAIL_MAILER=log` e remetente `nao-responda@horalis.example`. Nenhum Mailable, `Mail::` ou `notify()` em `app/` ou `routes/` (busca por `Mail::|Mailable|->notify(|Notification::` só encontra o item abaixo).
+- `app/Providers/EventServiceProvider.php:18-20`: o listener padrão `Registered → SendEmailVerificationNotification` continua registrado, mas nenhum código dispara o evento `Registered` (não há rota de cadastro).
+- `User` usa `Notifiable` (`app/Models/User.php:9`) e a tabela `password_resets` existe, mas não há rota de recuperação de senha; `config/auth.php:98` aponta para `password_reset_tokens`, tabela que nenhuma migration cria.
+- Colunas `email` em `users` (login da equipe), `pacientes` (login do app) e `profissionais` (cadastro). O e-mail não é canal de lembrete: `config/lembretes.php:7` só lista `whatsapp` e `sms`, e `app/Lembretes/Canais/` não tem canal de e-mail (removido em `5b4aca3`).
+
+### 2. O que os rastros dizem sobre a produção
+
+| Fato | Fonte |
+|------|-------|
+| Produção na AWS: "RDS, ElastiCache, aplicação e worker rodando lá"; a VPS foi desligada | #arquitetura [2021-06-07 09:35] Rafael Lima |
+| "Postgres gerenciado na AWS (RDS), uma instância" | postmortem 2022-04-14, Thiago Fonseca |
+| "Duas instâncias da aplicação Laravel atrás de um balanceador" | postmortem 2022-04-14, Thiago Fonseca; #arquitetura [2021-08-18 08:50] Thiago Fonseca |
+| "Um contêiner de worker para as filas" | postmortem 2022-04-14, Thiago Fonseca |
+| "Redis gerenciado (ElastiCache) para fila e sessões" | postmortem 2022-04-14, Thiago Fonseca; #arquitetura [2021-08-10 11:06] Rafael Lima |
+| Anexos num bucket S3 com bloqueio de acesso público e criptografia; role da aplicação só com put/get | #arquitetura [2021-08-10 11:08] e [2021-08-12 10:15] Thiago Fonseca |
+| "Sentry para erros" | postmortem 2022-04-14, Thiago Fonseca |
+| O deploy "é feito pela pipeline: atualiza o código nas duas instâncias, roda [as migrations] e reinicia o worker" (o texto de 2022 cita o `tenants:migrate`, que não existe mais) | postmortem 2022-04-14, Thiago Fonseca |
+| WhatsApp pela Cloud API da Meta com template aprovado; SMS pelo Twilio | #geral [2023-09-12 10:00–10:25] Rafael Lima; #arquitetura [2020-03-10 10:18] Rafael Lima |
+| Existe um ambiente de staging | #arquitetura [2022-09-14 11:20] Marcos Teixeira; [2023-07-05 10:00] Rafael Lima |
+| Atualizações do RDS com janela de indisponibilidade | #arquitetura [2024-02-07 09:40] Thiago Fonseca |
+| 900 clínicas ativas | #geral [2025-02-03 10:00] Helena Duarte |
+
+### 3. O que ninguém diz (Needs Input)
+
+- Como o scheduler (`schedule:work` ou cron) roda em produção. Só o compose de dev tem o serviço `scheduler` (`docker-compose.yml:44-46`, `d93c79b`).
+- Como funciona a pipeline de deploy. Não há arquivo de CI no repositório, e o único registro é o postmortem de 2022.
+- Se a produção usa nginx e PHP-FPM como no compose, ou outro arranjo de contêiner/balanceador. Nenhum rastro descreve o servidor web de produção.
+- Quantas instâncias de aplicação e de worker existem hoje. O último número registrado é de 2022 (duas instâncias, um worker).
+- Se `TrustProxies` é configurado de outra forma em produção (R02).
+- Se `CPF_HASH_KEY` e `APP_KEY` de produção ficam em algum cofre. As fontes só dizem que a chave do hash "deve ficar separada do banco" (e-mail de 2022-05-03, item 3).
+- Como o app do paciente é construído. Ele não está no repositório.

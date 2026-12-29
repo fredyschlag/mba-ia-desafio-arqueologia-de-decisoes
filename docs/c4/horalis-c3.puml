@@ -1,0 +1,87 @@
+@startuml horalis-c3
+!include <C4/C4_Component>
+
+title Horalis - C3 (componentes da aplicação Laravel) - estado do HEAD
+
+Person(equipe, "Equipe da clínica")
+System_Ext(app_paciente, "App do paciente", "Fora deste repositório")
+Container(nginx, "nginx / balanceador", "nginx 1.27.5 em dev", "Entrada HTTP")
+
+Container_Boundary(laravel, "Aplicação Laravel 10 (mesmo código em app, worker e scheduler)") {
+    Component(mw_web, "Pilha web", "Middlewares Laravel", "Cookies cifrados, StartSession (Redis), VerifyCsrfToken, auth (guard web)")
+    Component(mw_api, "Pilha API", "Middlewares Laravel + Sanctum", "throttle:api (60/min), auth:sanctum")
+    Component(tenancy, "Tenancy", "IdentificarTenant, TenantContext, TenantScope, BelongsToTenant", "Define a clínica pelo usuário ou dono do token; filtra os models por tenant_id")
+
+    Component(ctl_web, "Controllers do painel", "LoginController, AgendaController, AgendamentoController, PacienteController, ProfissionalController, ListaEsperaController, AnexoController", "Telas Blade")
+    Component(ctl_api, "Controllers API v1", "AuthController, HorarioController, Api\\V1\\AgendamentoController, AgendamentoResource", "JSON em /api/v1")
+
+    Component(agenda, "Agenda", "App\\Agenda\\Disponibilidade", "Horários livres, conflitos, bloqueios e feriados")
+    Component(anexos, "Anexos", "App\\Anexos\\ArmazenamentoAnexos", "Upload no disco s3 e URL temporária de 10 min")
+    Component(cripto, "Criptografia", "App\\Criptografia\\HashCpf + cast encrypted", "cpf e notas_clinicas cifrados; cpf_hash HMAC-SHA256")
+    Component(eventos, "Eventos e listeners", "AgendamentoStatusAlterado, RegistrarMudancaDeStatus, AvisarListaEspera", "Síncronos: log e marcação avisado_em")
+
+    Component(cmd_enf, "lembretes:enfileirar", "Console command (agendado a cada 10 min)", "Seleciona e despacha os lembretes; trava Cache::add")
+    Component(cmd_outros, "Outros comandos", "relatorios:faltas, pacientes:criptografar", "Execução manual")
+    Component(job, "EnviarLembreteAgendamento", "Job (fila notificacoes)", "tries=3, timeout=30, backoff 30/120/300")
+    Component(canais, "Cadeia de canais", "CanalLembrete, FabricaDeCanais, CanalComFallback", "whatsapp > sms; LogCanal quando o driver é log")
+    Component(whatsapp, "WhatsAppCloud", "Canal (Http client)", "Exige aceita_whatsapp e telefone")
+    Component(sms, "SmsTwilio", "Canal (Http client)", "Exige telefone")
+
+    Component(models, "Models Eloquent", "Tenant, User, Paciente, Profissional, Servico, Disponibilidade, Bloqueio, Agendamento, Anexo, ListaEspera", "Acesso ao banco")
+    Component(handler, "Exception Handler", "App\\Exceptions\\Handler", "Reporta ao Sentry")
+}
+
+ContainerDb(db, "postgres", "PostgreSQL 16 (RDS em produção)")
+ContainerQueue(redis, "redis", "Redis 7.2 (ElastiCache em produção)")
+ContainerDb(s3, "s3", "s3mock em dev (Amazon S3 em produção)")
+System_Ext(meta, "WhatsApp Cloud API (Meta)")
+System_Ext(twilio, "Twilio")
+System_Ext(sentry, "Sentry")
+
+Rel(equipe, nginx, "Usa o painel", "HTTP")
+Rel(app_paciente, nginx, "Chama /api/v1", "HTTP/JSON, Bearer")
+Rel(nginx, mw_web, "Rotas web", "FastCGI")
+Rel(nginx, mw_api, "Rotas /api", "FastCGI")
+
+Rel(mw_web, redis, "Lê e grava a sessão", "Redis")
+Rel(mw_web, tenancy, "Middleware tenant")
+Rel(mw_api, tenancy, "Middleware tenant")
+Rel(tenancy, ctl_web, "Encaminha com o contexto da clínica")
+Rel(tenancy, ctl_api, "Encaminha com o contexto da clínica")
+
+Rel(ctl_web, agenda, "Valida bloqueio e conflito")
+Rel(ctl_api, agenda, "Horários livres e conflitos")
+Rel(ctl_web, anexos, "Upload e download")
+Rel(ctl_web, cripto, "Busca e unicidade por cpf_hash")
+Rel(ctl_web, models, "Consulta e grava")
+Rel(ctl_api, models, "Consulta e grava (transação com lockForUpdate)")
+Rel(agenda, models, "Consulta agendamentos, disponibilidades e bloqueios")
+Rel(models, eventos, "alterarStatus dispara AgendamentoStatusAlterado")
+Rel(models, cripto, "Paciente recalcula cpf_hash ao salvar")
+Rel(tenancy, models, "TenantScope e preenchimento de tenant_id")
+Rel(models, db, "SQL", "PDO pgsql")
+Rel(anexos, s3, "put e temporaryUrl", "API S3")
+
+Rel(cmd_enf, models, "Agendamentos das próximas 24h por clínica")
+Rel(cmd_enf, redis, "Cache::add e dispatch do job", "Redis")
+Rel(cmd_outros, models, "Relatório de faltas")
+Rel(cmd_outros, db, "pacientes:criptografar usa DB::table", "PDO pgsql")
+Rel(redis, job, "Entregue ao worker", "queue:work redis")
+Rel(job, models, "Recarrega o agendamento; grava lembrete_enviado_em")
+Rel(job, canais, "enviar(paciente, mensagem)")
+Rel(canais, whatsapp, "1º canal")
+Rel(canais, sms, "Fallback")
+Rel(whatsapp, meta, "POST /{versao}/{phone_number_id}/messages", "HTTPS/JSON")
+Rel(sms, twilio, "POST /2010-04-01/Accounts/{sid}/Messages.json", "HTTPS/form")
+Rel(handler, sentry, "captureUnhandledException", "HTTPS")
+
+note right of laravel
+  O container app (PHP-FPM), o worker (queue:work)
+  e o scheduler (schedule:work) rodam a mesma imagem
+  e o mesmo código Laravel. Muda só o processo:
+  app atende HTTP, scheduler executa lembretes:enfileirar
+  e worker executa EnviarLembreteAgendamento.
+end note
+
+SHOW_LEGEND()
+@enduml
