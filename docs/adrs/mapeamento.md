@@ -207,3 +207,25 @@ Nenhum destes vira ADR, em nenhum status, nem como Rejected.
 | C13 | 2022-05-04 | e-mail 2022-05-04 09:15, Rafael Lima: "Vamos fazer a criptografia de CPF e notas clínicas antes de qualquer unificação" |
 | C14 | 2022-05-20 | ata 2022-05-20 (Marcos Teixeira), opção (d): "**Escolhida.**"; #arquitetura `[2022-05-20 12:30] Rafael Lima: ata da reunião de hoje tá no Notion` |
 | C15 | 2023-09-12 | #geral `[2023-09-12 10:00] Rafael Lima: ... o WhatsApp é o canal principal dos lembretes`; `16d93d2 2023-09-12 Marcos Teixeira \| feat: whatsapp como canal principal com fallback para sms` |
+
+---
+
+## Riscos para o HLD
+
+Problemas e riscos vistos no código ou nas fontes durante a escrita das ADRs. Não entram nas ADRs: são insumo para a seção de riscos do HLD (a ser escrito em docs/HLD.md).
+
+| # | Risco | Evidência |
+|---|-------|-----------|
+| R01 | O isolamento entre clínicas depende do escopo global da aplicação. Uma consulta fora dele (SQL cru, `DB::table`, `withoutGlobalScopes`) enxerga todas as clínicas. No HEAD, o comando de conversão da criptografia usa `DB::table` sem filtro de tenant. | ata 2022-05-20 (Marcos Teixeira), "Riscos discutidos"; `app/Console/Commands/CriptografarDadosPacientes.php` (linhas 22, 27, 35, 40); `tests/Feature/Tenancy/IsolamentoEntreClinicasTest.php` como mitigação |
+| R02 | `TrustProxies` confiava em todos os proxies desde `69b2887` (2021-05-11, "rodar atrás do load balancer"), mas voltou a `protected $proxies;` (sem proxies confiáveis) no upgrade `40d1dc9` (2023-07-11), e a produção roda atrás de balanceador. Needs Input: se a produção configura isso de outra forma. | `git log -S"proxies = '*'" -- app/Http/Middleware/TrustProxies.php` → `69b2887` e `40d1dc9`; postmortem 2022-04-14, "Contexto da infraestrutura" |
+| R03 | Os tokens Sanctum do app não expiram. | `config/sanctum.php`: `'expiration' => null` |
+| R04 | O lembrete é entregue pelo menos uma vez, não exatamente uma vez: o job envia e só depois grava `lembrete_enviado_em`, com `tries = 3`. Um job interrompido entre o envio e a gravação pode repetir a mensagem, o que já aconteceu em 2024-03-11. A trava de enfileiramento vale 1h. | `app/Jobs/EnviarLembreteAgendamento.php`; `app/Console/Commands/EnfileirarLembretes.php` (`Cache::add(..., now()->addHour())`); #arquitetura [2024-03-12 09:50–09:52] Thiago Fonseca |
+| R05 | Um único Redis atende fila, sessões e cache, inclusive a trava contra lembrete duplicado. | `.env.example` (`QUEUE_CONNECTION=redis`, `SESSION_DRIVER=redis`, `CACHE_DRIVER=redis`); postmortem 2022-04-14 ("Redis gerenciado (ElastiCache) para fila e sessões") |
+| R06 | Produção com uma única instância de RDS, e o limite de conexões já preocupava em 2022. | postmortem 2022-04-14 ("uma instância"); ata 2022-05-20, opção (b) |
+| R07 | Infra e deploy não estão no repositório: não há IaC nem CI, e o scheduler de produção não é descrito em lugar nenhum. | `cad4e26` (remove o deploy da VPS); ausência de diretório .github e de arquivos de CI; mapeamento (c), C10 |
+| R08 | Dependência de provedores externos no fluxo de lembretes (Meta Cloud API e Twilio). Instabilidade do Twilio já gerou jobs presos e mensagens repetidas. | `app/Lembretes/Canais/WhatsAppCloud.php`; `app/Lembretes/Canais/SmsTwilio.php`; #arquitetura [2024-03-12 09:50] Thiago Fonseca |
+| R09 | O aceite de WhatsApp só pode ser registrado no painel. O app não tem rota para isso, embora a mudança tenha sido anunciada "na próxima versão". | `git grep aceita_whatsapp HEAD -- app routes` (só `PacienteController`, model e `WhatsAppCloud`); #geral [2023-09-12 10:09] Beatriz Nogueira |
+| R10 | Não existe procedimento automatizado para pausar o worker durante deploys, e a ação do postmortem ficou sem commit. | postmortem 2022-04-14, "O que não funcionou" e "Ações"; mapeamento (g1) |
+| R11 | O `.env.example` traz chaves fixas de desenvolvimento (`APP_KEY` e `CPF_HASH_KEY`, esta com o comentário "chave fixa de desenvolvimento"). Reaproveitá-las fora do dev comprometeria a criptografia e o hash do CPF. | `.env.example` |
+| R12 | `docs/ARQUITETURA.md` está desatualizado desde julho de 2019 e descreve como vigentes mecanismos que não existem mais (schema por clínica, VPS, disco local, sessão em arquivo). | mapeamento (g2); `dd800dc` 2019-07-03 |
+| R13 | A busca de pacientes por nome é feita no banco. A busca tolerante a erro foi testada e revertida, com a ressalva de que a busca atual "dá conta" para o volume de então. | D06; #geral [2023-06-06 10:31–10:32] Marcos Teixeira e Thiago Fonseca |
